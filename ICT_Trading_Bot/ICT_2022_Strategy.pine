@@ -1,0 +1,145 @@
+//@version=6
+strategy("ICT 2022 Pure Mentorship (1H Sweep -> 15m MSS)", overlay=true, initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=1.0)
+
+// =========================================================================
+// INPUTS
+// =========================================================================
+grp_time    = "Time & Kill Zones (EST)"
+kz_london   = input.session("0200-0500", "London Kill Zone", group=grp_time)
+kz_newyork  = input.session("0700-1000", "New York Kill Zone", group=grp_time)
+kz_lonclose = input.session("1000-1200", "London Close KZ", group=grp_time)
+
+grp_logic   = "Strategy Logic"
+swing_lookback = input.int(5, "Swing High/Low Lookback", group=grp_logic)
+atr_mult    = input.float(1.5, "Displacement Multiplier", group=grp_logic)
+rr_ratio    = input.float(3.0, "Risk:Reward Ratio", group=grp_logic)
+
+// =========================================================================
+// TIME & KILL ZONES
+// =========================================================================
+in_session(sess) => not na(time(timeframe.period, sess, "America/New_York"))
+is_killzone = in_session(kz_london) or in_session(kz_newyork) or in_session(kz_lonclose)
+bgcolor(is_killzone ? color.new(color.blue, 96) : na)
+
+// =========================================================================
+// HTF (1HR) LIQUIDITY SWEEP DETECTION
+// =========================================================================
+// We calculate 1H swings and sweeps inside a function to request via security
+f_htf_sweeps() =>
+    ph = ta.pivothigh(high, swing_lookback, swing_lookback)
+    pl = ta.pivotlow(low, swing_lookback, swing_lookback)
+    
+    var float last_sh = na
+    var float last_sl = na
+    
+    if not na(ph)
+        last_sh := ph
+    if not na(pl)
+        last_sl := pl
+        
+    // Sweep detection on 1H
+    // SSL Sweep: 1H Low goes below last 1H SL, but close stays above (or just wick sweep)
+    htf_ssl_sweep = low < last_sl and close > last_sl
+    htf_bsl_sweep = high > last_sh and close < last_sh
+    
+    [htf_ssl_sweep[1], htf_bsl_sweep[1], last_sl[1], last_sh[1]]
+
+// Request 1H data
+[htf_ssl_sweep, htf_bsl_sweep, htf_sl_level, htf_sh_level] = request.security(syminfo.tickerid, "60", f_htf_sweeps(), lookahead=barmerge.lookahead_on)
+
+// =========================================================================
+// LTF (15M) MARKET STRUCTURE & ENTRY
+// =========================================================================
+// 15m Swings for MSS
+ltf_ph = ta.pivothigh(high, 3, 3)
+ltf_pl = ta.pivotlow(low, 3, 3)
+
+var float last_ltf_ph = na
+var float last_ltf_pl = na
+
+if not na(ltf_ph)
+    last_ltf_ph := ltf_ph
+if not na(ltf_pl)
+    last_ltf_pl := ltf_pl
+
+// State Machine for the 2022 Setup
+// 0: Idle, 1: 1H Swept (Waiting for 15m MSS), 2: MSS Occurred (Waiting for Pullback)
+var int state = 0
+var int side = 0 // 1: Long, -1: Short
+var int timer = 0
+var float entry_limit = na
+var float stop_loss = na
+
+timer += 1
+if timer > 20 // Reset after 20 bars if no entry
+    state := 0
+
+// Reset if Killzone ends
+if not is_killzone
+    state := 0
+
+// displacement check
+atr = ta.atr(14)
+is_displacement = math.abs(close - open) > (atr * atr_mult)
+
+// --- BULLISH SETUP ---
+// 1. Detect 1H SSL Sweep
+if state == 0 and htf_ssl_sweep and is_killzone
+    state := 1
+    side := 1
+    timer := 0
+
+// 2. Detect 15m MSS (Close above last 15m Swing High)
+if state == 1 and side == 1 and close > last_ltf_ph and is_displacement
+    state := 2
+    entry_limit := last_ltf_ph // Breaker Level
+    stop_loss := low[1] < low ? low[1] : low // Candle low or previous candle low
+    timer := 0
+
+// 3. Execution (Pullback to Breaker/FVG)
+if state == 2 and side == 1
+    if low <= entry_limit
+        strategy.entry("Long", strategy.long)
+        state := 0
+    
+// --- BEARISH SETUP ---
+// 1. Detect 1H BSL Sweep
+if state == 0 and htf_bsl_sweep and is_killzone
+    state := 1
+    side := -1
+    timer := 0
+
+// 2. Detect 15m MSS (Close below last 15m Swing Low)
+if state == 1 and side == -1 and close < last_ltf_pl and is_displacement
+    state := 2
+    entry_limit := ltf_pl // Breaker Level
+    stop_loss := high[1] > high ? high[1] : high
+    timer := 0
+
+// 3. Execution
+if state == 2 and side == -1
+    if high >= entry_limit
+        strategy.entry("Short", strategy.short)
+        state := 0
+
+// Exit Logic
+if strategy.position_size > 0
+    risk = math.abs(strategy.position_avg_price - stop_loss)
+    tp = strategy.position_avg_price + (risk * rr_ratio)
+    strategy.exit("Exit Long", "Long", stop=stop_loss, limit=tp)
+
+if strategy.position_size < 0
+    risk = math.abs(strategy.position_avg_price - stop_loss)
+    tp = strategy.position_avg_price - (risk * rr_ratio)
+    strategy.exit("Exit Short", "Short", stop=stop_loss, limit=tp)
+
+// =========================================================================
+// VISUALS
+// =========================================================================
+plot(htf_sh_level, "1H BSL Level", color=color.red, style=plot.style_linebr)
+plot(htf_sl_level, "1H SSL Level", color=color.green, style=plot.style_linebr)
+
+plotshape(state == 1 and side == 1, "1H SSL Swept", shape.triangleup, location.belowbar, color.green, size=size.small)
+plotshape(state == 1 and side == -1, "1H BSL Swept", shape.triangledown, location.abovebar, color.red, size=size.small)
+
+plotshape(state == 2, "MSS Detected", shape.diamond, location.top, color.yellow, size=size.tiny)
